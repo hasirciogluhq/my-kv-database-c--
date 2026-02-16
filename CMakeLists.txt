@@ -17,7 +17,7 @@ include_directories(
 )
 link_directories(/usr/local/lib)
 
-# main.cpp + election.cpp
+# Server executable
 add_executable(MyKvDb
     main.cpp
     src/file_manager.cpp
@@ -27,3 +27,11 @@ add_executable(MyKvDb
 )
 
 target_link_libraries(MyKvDb PRIVATE Boost::boost Boost::filesystem Boost::thread ${Boost_LIBRARIES})
+
+# Test client executable
+add_executable(TestClient
+    test_client.cpp
+    src/network/buffer.cpp
+)
+
+target_link_libraries(TestClient PRIVATE Boost::boost ${Boost_LIBRARIES})
