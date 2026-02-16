@@ -1,0 +1,168 @@
+#include <boost/asio.hpp>
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/asio/read_until.hpp>
+#include <iostream>
+#include <map>
+#include <string>
+#include <sstream>
+
+// İsim uzaylarını kısaltalım, okunabilirlik artsın
+namespace asio = boost::asio;
+using asio::ip::tcp;
+
+// --- GLOBAL DATABASE (Tek thread olduğu için mutex'e GEREK YOK!) ---
+// Eğer thread havuzu kullansaydık mutex gerekirdi.
+// Tek thread + Coroutine = Lock-Free Concurrency!
+std::map<std::string, std::string> users = { {"admin", "1234"} };
+
+// --- YARDIMCI: ASYNC SLEEP ---
+// Bu fonksiyon thread'i uyutmaz! Sadece çağıran coroutine'i askıya alır.
+// O sırada sunucu binlerce başka isteği yanıtlar.
+asio::awaitable<void> async_sleep(asio::steady_timer& timer, int seconds) {
+    timer.expires_after(std::chrono::seconds(seconds));
+    // co_await burada "Sihirli" kelime. 
+    // Timer bitene kadar kontrolü Event Loop'a (main) geri verir.
+    co_await timer.async_wait(asio::use_awaitable); 
+}
+
+// --- CLIENT HANDLER (Her bağlantı için bir tane "spawn" edilir) ---
+asio::awaitable<void> handle_client(tcp::socket socket) {
+    try {
+        auto executor = socket.get_executor();
+        asio::steady_timer timer(executor);
+        asio::streambuf buffer; // Dinamik buffer
+        
+        bool is_logged_in = false;
+        std::string current_user = "";
+
+        // İstemciye hoş geldin mesajı
+        std::string welcome = "Sunucuya Baglandiniz (Boost.Asio + C++20)\n";
+        co_await asio::async_write(socket, asio::buffer(welcome), asio::use_awaitable);
+
+        while (true) {
+            // 1. Veri oku (Satır sonuna kadar \n)
+            // Bu satırda coroutine "donar", veri gelince uyanır.
+            std::size_t n = co_await asio::async_read_until(socket, buffer, "\n", asio::use_awaitable);
+
+            // Buffer'dan string'e çevir
+            std::istream is(&buffer);
+            std::string line;
+            std::getline(is, line);
+            
+            // Satır sonu temizliği (\r falan varsa)
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+
+            std::stringstream ss(line);
+            std::string cmd;
+            ss >> cmd;
+
+            std::string response;
+
+            if (cmd == "REGISTER") {
+                std::string u, p;
+                ss >> u >> p;
+                if (users.contains(u)) {
+                    response = "ERR: Kullanici zaten var.\n";
+                } else {
+                    users[u] = p;
+                    response = "OK: Kayit basarili.\n";
+                }
+            }
+            else if (cmd == "LOGIN") {
+                std::string u, p;
+                ss >> u >> p;
+                if (users.contains(u) && users[u] == p) {
+                    is_logged_in = true;
+                    current_user = u;
+                    response = "OK: Hosgeldin " + u + "\n";
+                } else {
+                    response = "ERR: Hatali giris.\n";
+                }
+            }
+            else if (cmd == "JOB") { // ASIL OLAY BURADA
+                if (!is_logged_in) {
+                    response = "ERR: Giris yapmalisin.\n";
+                } else {
+                    int sure;
+                    ss >> sure;
+                    if (sure <= 0) sure = 1;
+
+                    // Kullanıcıya "Başladım" de
+                    std::string start_msg = "WAIT: " + std::to_string(sure) + " saniye islem yapiliyor...\n";
+                    co_await asio::async_write(socket, asio::buffer(start_msg), asio::use_awaitable);
+
+                    // --- NON-BLOCKING WAIT ---
+                    // Burada veritabanı sorgusu, disk işlemi veya hesaplama olduğunu hayal et.
+                    // Thread burada bloklanmaz! Hemen diğer client'a geçer.
+                    co_await async_sleep(timer, sure);
+
+                    response = "DONE: Islem tamamlandi!\n";
+                }
+            }
+            else if (cmd == "EXIT") {
+                break; // Döngüden çık, socket kapanır.
+            }
+            else {
+                response = "UNKNOWN: Komutlar: REGISTER, LOGIN, JOB <sn>, EXIT\n";
+            }
+
+            // Cevabı yaz (Yazma işleminin bitmesini bekle ama bloklama)
+            co_await asio::async_write(socket, asio::buffer(response), asio::use_awaitable);
+        }
+
+    } catch (std::exception& e) {
+        // İstemci bağlantıyı koparırsa buraya düşer
+        // std::cerr << "Client exception: " << e.what() << "\n";
+    }
+    // Socket scope dışına çıkınca destructor otomatik close yapar.
+}
+
+// --- SERVER LISTENER ---
+asio::awaitable<void> listener(tcp::acceptor acceptor) {
+    while (true) {
+        // Yeni bağlantı bekle (Bloklamaz, askıya alır)
+        tcp::socket socket = co_await acceptor.async_accept(asio::use_awaitable);
+        
+        // Bağlantı geldi! Hemen yeni bir coroutine "fırlat" (Go'daki 'go func()' gibi)
+        // 'detached' demek: "Ben sonucunu beklemiyorum, kendi kendine yaşasın ve ölsün"
+        asio::co_spawn(
+            acceptor.get_executor(),
+            handle_client(std::move(socket)),
+            asio::detached
+        );
+    }
+}
+
+int main() {
+    try {
+        // 1. IO Context: Motorumuz. (Go Runtime gibi)
+        asio::io_context ctx(1); // 1 = Concurrency hint (Tek thread çalışacağız)
+
+        // 2. Sinyal yakalama (Ctrl+C ile düzgün kapatmak için)
+        asio::signal_set signals(ctx, SIGINT, SIGTERM);
+        signals.async_wait([&](auto, auto){ ctx.stop(); });
+
+        // 3. Port dinleme ayarları
+        unsigned short port = 8080;
+        tcp::acceptor acceptor(ctx, {tcp::v4(), port});
+        
+        // 4. Listener Coroutine'i başlat
+        asio::co_spawn(ctx, listener(std::move(acceptor)), asio::detached);
+
+        std::cout << "Server calisiyor (Port " << port << "). Boost.Asio + Coroutines.\n";
+        std::cout << "Tek Thread, Non-Blocking.\n";
+
+        // 5. MOTORU ÇALIŞTIR!
+        // Bu fonksiyon sonsuz döngüye girer ve tüm async işleri yönetir.
+        ctx.run();
+
+    } catch (std::exception& e) {
+        std::cerr << "Exception: " << e.what() << "\n";
+    }
+
+    return 0;
+}
