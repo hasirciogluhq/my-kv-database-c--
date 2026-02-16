@@ -11,7 +11,7 @@ find_package(Boost REQUIRED COMPONENTS thread filesystem) # opsiyonel
 
 include_directories(
     /usr/local/include
-    ./src/**/*.hpp
+    ${CMAKE_SOURCE_DIR}/include
     ${Protobuf_INCLUDE_DIRS}
     ${Boost_INCLUDE_DIRS}
 )
@@ -19,8 +19,11 @@ link_directories(/usr/local/lib)
 
 # main.cpp + election.cpp
 add_executable(MyKvDb
-    src/main.cpp
+    main.cpp
     src/file_manager.cpp
+    src/network/buffer.cpp
+    src/network/packets.cpp
+    src/network/tcp_server.cpp
 )
 
 target_link_libraries(MyKvDb PRIVATE Boost::boost Boost::filesystem Boost::thread ${Boost_LIBRARIES})

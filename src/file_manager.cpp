@@ -4,7 +4,7 @@
 #include <fstream>
 #include <sstream> // std::stringstream
 #include <boost/filesystem.hpp>
-#include "file_manager.h"
+#include "../include/file_manager.h"
 
 // Boost Filesystem namespace kısaltması
 namespace fs = boost::filesystem;
